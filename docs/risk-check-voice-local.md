@@ -1,6 +1,6 @@
 # Risikoanalyse — Sprachnachrichten über record und just_audio
 
-**Stand:** 2026-11-10, vor dem Build auf `local/voice-record`  
+**Stand:** 2026-11-10, nach dem Debug-Build auf `local/voice-record`  
 **Änderung:** Aufnahme und Wiedergabe folgen dem 0xProximity-Muster. `record` 6 schreibt AAC-LC in eine m4a-Datei (MediaRecorder). `just_audio` spielt diese Datei. Die eigene Kette AudioRecord → MediaCodec → MediaMuxer ist aus dem App-Pfad entfernt.  
 **Gerätebeleg:** noch keiner. Diese Datei ist die Analyse vor dem Build, keine Abnahme. Der Emulator auf dieser VM hat kein `/dev/kvm` und ist deshalb kein Beleg.
 
@@ -35,8 +35,8 @@
 |---|---|---|---|
 | Gate: zu kurz, leer, Peak null, Decode-Fehler abgelehnt; leise Sprache mit Peak bleibt | automatisch | bestanden, 10.11.2026 | `flutter test` für `audio_prep_test` und `voice_meter_test`, 9 Tests grün |
 | Analyzer der geänderten Dart-Dateien | automatisch | bestanden | `flutter analyze` ohne Befund |
-| Debug-APK für den Testserver, Split, arm64-v8a | lokal | vor dem Build | Befehl wie die bisherigen Testserver-Builds, lokaler Debug-Schlüssel |
-| Aufnahme, Wiedergabe, Mikrofontest | Emulator | nicht gelaufen | kein `/dev/kvm` |
+| Debug-APK für den Testserver, Split, arm64-v8a | lokal | gebaut, nicht installiert | `app-arm64-v8a-debug.apk`, 60915017 Bytes, SHA-256 `9decdcdd4c46ef7e331519a7a78f78219d764101106c3e45df6f6f69dbc9e272`. Kernel enthält `https://hoobird.0xneoncode.de`. Signer SHA-256 `2b95de4aa12da517ff306c7d4ae5a8d9dcbee4fc7ef4c438b2db75209dceae06`, nicht das Zertifikat von APK -7. |
+| Aufnahme, Wiedergabe, Mikrofontest | Emulator | nicht gelaufen | kein `/dev/kvm`. Ein Emulator-Ton wäre ohnehin nur ein schwacher Beleg. |
 | 10 s normale Lautstärke, auf beiden Seiten verständlich | nur Xiaomi und zweites Gerät | nur am Handy | |
 | Ruhige Sprache wird nicht verworfen | nur Xiaomi | nur am Handy | |
 | Wiedergabe ohne Knacken | nur Xiaomi | nur am Handy | |
@@ -48,7 +48,7 @@
 
 ## Kurzer Testablauf für das Xiaomi 14
 
-Die APK wird hier nicht installiert.
+Die APK wird hier nicht installiert. Die arm64-Datei liegt auch unter `~/Downloads/hoobird-arm64-v8a-debug-testserver-8.apk`, SHA-256 `9decdcdd4c46ef7e331519a7a78f78219d764101106c3e45df6f6f69dbc9e272`, 60915017 Bytes.
 
 1. HooBird auf dem Xiaomi deinstallieren. Der neue lokale Debug-Schlüssel ist nicht das Zertifikat von APK -7.
 2. Die arm64-Debug-APK installieren und als Testkontakt an `https://hoobird.0xneoncode.de` anmelden. Konten nur aus `~/Downloads/HooBird-TEST-ACCOUNTS.txt`.
