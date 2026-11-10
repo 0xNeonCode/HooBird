@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hoobird/audio_prep.dart';
+import 'package:hoobird/voice_io.dart';
 
 Uint8List _box(String type, List<int> body) {
   final size = 8 + body.length;
@@ -61,7 +62,7 @@ void main() {
       voiceTakeRejection(byteLength: 8000, elapsedMs: 1500, rms: 0.2, decoded: true, maxAbs: 8000),
       isNull,
     );
-    // All-zero PCM and a decode that did not run must not be sent.
+    // All-zero audio and a decode that did not run must not be sent.
     expect(
       voiceTakeRejection(byteLength: 34607, elapsedMs: 4200, rms: 0, decoded: true, maxAbs: 0),
       'silent',
@@ -70,15 +71,23 @@ void main() {
       voiceTakeRejection(byteLength: 34607, elapsedMs: 4200, rms: 0.2, decoded: false, maxAbs: 8000),
       'silent',
     );
+    // Quiet speech used to die on an RMS floor of 0.01. A real peak is enough.
     expect(
       voiceTakeRejection(byteLength: 8000, elapsedMs: 1500, rms: 0.009, decoded: true, maxAbs: 40),
-      'silent',
+      isNull,
     );
     expect(voiceMinimumMs, 1000);
     expect(voiceMinimumBytes, 1024);
-    expect(voiceSilenceRms, 0.01);
     expect(voiceTakeHint('too_short'), 'Zu kurz. Halte die Taste etwas länger.');
     expect(voiceTakeHint('empty'), 'Mikrofon blockiert. Nichts wurde gesendet.');
     expect(voiceTakeHint('silent'), 'Mikrofon blockiert. Nichts wurde gesendet.');
+  });
+
+  test('MediaRecorder-Stille hat Peak null, leise Sprache einen Peak', () {
+    expect(VoiceIo.peakFromDb(-160), 0);
+    expect(VoiceIo.peakFromDb(-90), 0);
+    expect(VoiceIo.peakFromDb(-40) > 0, isTrue);
+    expect(VoiceIo.meterFromDb(-160), 0);
+    expect(VoiceIo.meterFromDb(0), 1);
   });
 }

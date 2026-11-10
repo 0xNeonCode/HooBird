@@ -12,8 +12,8 @@ import 'package:path_provider/path_provider.dart';
 import '../audio_prep.dart';
 import '../voice_io.dart';
 
-/// Hidden diagnostic. Records three seconds from the same pipeline as a voice
-/// note and shows the source, the PCM peak, and whether that take would be sent.
+/// Hidden diagnostic. Records three seconds through the same `record` /
+/// `just_audio` path as a voice note and shows whether that take would be sent.
 class MicTestPage extends StatefulWidget {
   const MicTestPage({super.key});
 
@@ -105,8 +105,8 @@ class _MicTestPageState extends State<MicTestPage> {
         'mime=${take.mime}',
         'elapsedMs=${take.elapsedMs}',
         'bytes=$length',
-        'pcmMax=${take.pcmMaxAbs}',
-        'pcmRms=${take.pcmRms}',
+        'peak=${take.maxAbs}',
+        'peakRatio=${take.rms}',
         'fileDecoded=${take.fileDecoded}',
         'fileMax=${take.fileMaxAbs}',
         'fileRms=${take.fileRms}',

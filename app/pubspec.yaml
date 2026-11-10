@@ -23,6 +23,8 @@ dependencies:
   scrollable_positioned_list: ^0.3.8
   camera: ^0.12.2
   zxing2: ^0.2.4
+  record: ^6.2.1
+  just_audio: ^0.9.43
 dev_dependencies:
   flutter_test:
     sdk: flutter

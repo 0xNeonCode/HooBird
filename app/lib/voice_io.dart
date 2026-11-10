@@ -3,11 +3,15 @@
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:just_audio/just_audio.dart';
+import 'package:record/record.dart';
 
-/// Result of stopping a take. Silence is [rms] from the decoded file.
+/// Result of stopping a take. [maxAbs] is zero only when the recorder
+/// reported no peak. Quiet speech keeps a positive peak.
 class VoiceTake {
   const VoiceTake({
     required this.elapsedMs,
@@ -44,20 +48,31 @@ class VoiceTake {
   final String path;
 }
 
-/// Android microphone and playback. Other platforms have no recorder here.
+/// Android voice notes through the same libraries as 0xProximity:
+/// `record` writes AAC-LC in an m4a file, `just_audio` plays that file.
 ///
-/// One EventChannel subscription is kept for the process. Creating a new
-/// `receiveBroadcastStream` per listener races listen/cancel and clears the
-/// native sink, so amplitude events never arrive and the meter stays empty.
+/// The previous AudioRecord → MediaCodec → MediaMuxer path is not used.
+/// Permission and the logcat line stay on the platform channel so a blocked
+/// microphone can still open system settings and `adb logcat -s HooBirdVoice`
+/// still shows the take.
 class VoiceIo {
   static const _methods = MethodChannel('dev.hoobird.spike.hoobird/voice');
-  static const _events = EventChannel('dev.hoobird.spike.hoobird/voice_events');
+
+  /// Same call 0xProximity uses. The package default is 44.1 kHz AAC-LC.
+  static const _config = RecordConfig(encoder: AudioEncoder.aacLc);
 
   static final _listeners = <void Function(Map<String, Object?>)>{};
-  static StreamSubscription<dynamic>? _subscription;
-  static Future<void>? _opening;
+  static AudioRecorder? _recorder;
+  static StreamSubscription<Amplitude>? _levels;
+  static AudioPlayer? _player;
+  static StreamSubscription<Duration>? _positionSub;
+  static DateTime? _started;
+  static String _path = '';
+  static double _peakDb = -160;
 
   static bool get supported => Platform.isAndroid;
+
+  static AudioRecorder get _rec => _recorder ??= AudioRecorder();
 
   static Map<String, Object?> parseEvent(Object? event) {
     if (event is! Map) return const {'kind': 'ignored'};
@@ -72,7 +87,7 @@ class VoiceIo {
     _listeners.remove(listener);
   }
 
-  /// Test hook. The widget tests push the same maps the channel would.
+  /// Test hook. The widget tests push the same maps a live take would.
   @visibleForTesting
   static void debugDispatch(Object? event) => _dispatch(event);
 
@@ -96,33 +111,7 @@ class VoiceIo {
     }
   }
 
-  static Future<void> ensureListening() {
-    if (!supported) return Future<void>.value();
-    return _opening ??= _listen();
-  }
-
-  static Future<void> _listen() async {
-    _subscription ??= _events.receiveBroadcastStream().listen(
-      _dispatch,
-      onError: (Object error) {
-        unawaited(log('event stream error $error'));
-      },
-    );
-    if (_subscription == null) return;
-    for (var attempt = 0; attempt < 20; attempt++) {
-      try {
-        final ready = await _methods.invokeMethod<bool>('eventsReady');
-        if (ready == true) {
-          await log('listen ready');
-          return;
-        }
-      } on PlatformException {
-        // The activity may still be registering the channel.
-      }
-      await Future<void>.delayed(const Duration(milliseconds: 25));
-    }
-    await log('listen not ready, sink stayed null');
-  }
+  static Future<void> ensureListening() => Future<void>.value();
 
   static Future<void> log(String message) async {
     // ignore: avoid_print
@@ -136,6 +125,7 @@ class VoiceIo {
   }
 
   static Future<String> permission() async {
+    if (!supported) return 'denied';
     final value = await _methods.invokeMethod<String>('permission');
     return value ?? 'denied';
   }
@@ -144,60 +134,171 @@ class VoiceIo {
     return _methods.invokeMethod<void>('openSettings');
   }
 
-  static int _int(Object? value) => value is num ? value.toInt() : 0;
+  /// MediaRecorder silence is about -160 dBFS. One non-zero sample is near -90.
+  static int peakFromDb(double db) {
+    if (db <= -90) return 0;
+    final linear = math.pow(10, db / 20) * 32767;
+    return linear.round().clamp(1, 32767);
+  }
 
-  static double _double(Object? value) => value is num ? value.toDouble() : 0;
+  /// Room noise sits near the floor. Speech in the top 45 dB moves the meter.
+  static double meterFromDb(double db) {
+    if (db <= -45) return 0;
+    return ((db + 45) / 45).clamp(0.0, 1.0);
+  }
 
   static Future<void> start(String path) async {
-    await log('start requested');
-    await ensureListening();
-    await _methods.invokeMethod<void>('start', {'path': path});
+    await log('start requested record/aacLc');
+    await _levels?.cancel();
+    _levels = null;
+    _started = DateTime.now();
+    _path = path;
+    _peakDb = -160;
+    try {
+      await _rec.start(_config, path: path);
+    } catch (error) {
+      final file = File(path);
+      if (await file.exists()) {
+        await file.delete();
+      }
+      _started = null;
+      _path = '';
+      throw PlatformException(code: 'record_failed', message: '$error');
+    }
+    _levels = _rec.onAmplitudeChanged(const Duration(milliseconds: 100)).listen(
+      (amp) {
+        final started = _started;
+        if (started == null) return;
+        if (amp.max > _peakDb) _peakDb = amp.max;
+        if (amp.current > _peakDb) _peakDb = amp.current;
+        final peak = peakFromDb(_peakDb);
+        _dispatch({
+          'kind': 'recording',
+          'elapsedMs': DateTime.now().difference(started).inMilliseconds,
+          'amplitude': meterFromDb(amp.current),
+          'source': 'record/aacLc',
+          'sampleRate': 44100,
+          'maxAbs': peak,
+          'rms': peak / 32767,
+        });
+      },
+      onError: (Object error) {
+        unawaited(log('amplitude error $error'));
+      },
+    );
     await log('start returned');
   }
 
   static Future<VoiceTake> stop() async {
-    final value = await _methods.invokeMethod<dynamic>('stop');
-    if (value is Map) {
-      final take = VoiceTake(
-        elapsedMs: _int(value['elapsedMs']),
-        bytes: _int(value['bytes']),
-        rms: _double(value['rms']),
-        decoded: value['decoded'] == true,
-        maxAbs: _int(value['maxAbs']),
-        source: '${value['source'] ?? ''}',
-        sampleRate: _int(value['sampleRate']),
-        pcmMaxAbs: _int(value['pcmMaxAbs']),
-        pcmRms: _double(value['pcmRms']),
-        fileMaxAbs: _int(value['fileMaxAbs']),
-        fileRms: _double(value['fileRms']),
-        fileDecoded: value['fileDecoded'] == true,
-        container: '${value['container'] ?? ''}',
-        mime: '${value['mime'] ?? ''}',
-        path: '${value['path'] ?? ''}',
-      );
-      await log(
-        'stop source=${take.source} rate=${take.sampleRate} bytes=${take.bytes} elapsed=${take.elapsedMs} pcmMax=${take.pcmMaxAbs} pcmRms=${take.pcmRms} fileMax=${take.fileMaxAbs} fileRms=${take.fileRms} fileDecoded=${take.fileDecoded} container=${take.container} gateMax=${take.maxAbs} gateRms=${take.rms} decoded=${take.decoded}',
-      );
-      return take;
+    final started = _started;
+    final path = _path;
+    _started = null;
+    _path = '';
+    await _levels?.cancel();
+    _levels = null;
+    if (started == null || path.isEmpty) {
+      return const VoiceTake(elapsedMs: 0, bytes: 0, rms: 0, decoded: false, maxAbs: 0);
     }
-    if (value is int) {
-      return VoiceTake(elapsedMs: value, bytes: 0, rms: 0, decoded: false, maxAbs: 0);
+    String? stopped;
+    try {
+      stopped = await _rec.stop();
+    } catch (error) {
+      throw PlatformException(code: 'record_stop_failed', message: '$error');
     }
-    return const VoiceTake(elapsedMs: 0, bytes: 0, rms: 0, decoded: false, maxAbs: 0);
+    final stored = (stopped == null || stopped.isEmpty) ? path : stopped;
+    final file = File(stored);
+    final bytes = await file.exists() ? await file.length() : 0;
+    final elapsed = DateTime.now().difference(started).inMilliseconds;
+    final peak = peakFromDb(_peakDb);
+    final decoded = bytes > 0 && await _filePlays(stored);
+    final take = VoiceTake(
+      elapsedMs: elapsed,
+      bytes: bytes,
+      rms: peak / 32767,
+      decoded: decoded,
+      maxAbs: peak,
+      source: 'record/aacLc',
+      sampleRate: 44100,
+      pcmMaxAbs: peak,
+      pcmRms: peak / 32767,
+      fileMaxAbs: peak,
+      fileRms: peak / 32767,
+      fileDecoded: decoded,
+      container: 'm4a',
+      mime: 'audio/mp4',
+      path: stored,
+    );
+    await log(
+      'stop source=${take.source} rate=${take.sampleRate} bytes=${take.bytes} elapsed=${take.elapsedMs} peakDb=$_peakDb gateMax=${take.maxAbs} decoded=${take.decoded} container=${take.container}',
+    );
+    return take;
+  }
+
+  static Future<bool> _filePlays(String path) async {
+    final probe = AudioPlayer();
+    try {
+      final duration = await probe.setFilePath(path);
+      return duration != null && duration > Duration.zero;
+    } catch (error) {
+      await log('decode failed $error');
+      return false;
+    } finally {
+      await probe.dispose();
+    }
+  }
+
+  static Future<AudioPlayer> _playback() async {
+    final player = _player ??= AudioPlayer();
+    if (_positionSub == null) {
+      _positionSub = player.positionStream.listen((position) {
+        _dispatch({
+          'kind': 'playback',
+          'positionMs': position.inMilliseconds,
+          'durationMs': player.duration?.inMilliseconds ?? 0,
+          'completed': false,
+        });
+      });
+      player.playerStateStream.listen((state) {
+        if (state.processingState != ProcessingState.completed) return;
+        final duration = player.duration?.inMilliseconds ?? 0;
+        _dispatch({
+          'kind': 'playback',
+          'positionMs': duration,
+          'durationMs': duration,
+          'completed': true,
+        });
+      });
+    }
+    return player;
   }
 
   static Future<int> play(String path, double speed) async {
-    final value = await _methods.invokeMethod<int>('play', {'path': path, 'speed': speed});
-    return value ?? 0;
+    try {
+      final player = await _playback();
+      await player.stop();
+      final duration = await player.setFilePath(path);
+      await player.setSpeed(speed);
+      await player.play();
+      return duration?.inMilliseconds ?? 0;
+    } catch (error) {
+      if (error is PlatformException) rethrow;
+      throw PlatformException(code: 'play_failed', message: '$error');
+    }
   }
 
-  static Future<void> pause() => _methods.invokeMethod<void>('pause');
-
-  static Future<void> resume() => _methods.invokeMethod<void>('resume');
-
-  static Future<void> speed(double value) {
-    return _methods.invokeMethod<void>('speed', {'speed': value});
+  static Future<void> pause() async {
+    await _player?.pause();
   }
 
-  static Future<void> stopPlayback() => _methods.invokeMethod<void>('stopPlayback');
+  static Future<void> resume() async {
+    await _player?.play();
+  }
+
+  static Future<void> speed(double value) async {
+    await _player?.setSpeed(value);
+  }
+
+  static Future<void> stopPlayback() async {
+    await _player?.stop();
+  }
 }

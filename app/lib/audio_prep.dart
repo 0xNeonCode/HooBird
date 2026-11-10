@@ -90,16 +90,11 @@ int _u64(Uint8List data, int offset) {
 /// Under a second is a slip. A tiny file has no audio payload.
 const voiceMinimumMs = 1000;
 
-/// AAC at 64 kbit/s is several kilobytes per second. Under this is not a take.
+/// AAC at a normal voice bitrate is several kilobytes per second. Under this is not a take.
 const voiceMinimumBytes = 1024;
 
-/// Full-scale RMS. Encoder noise of a muted mic stays under this. Speech does not.
-/// The UI peak is not used. The gate reads the captured PCM and the decoded file.
-const voiceSilenceRms = 0.01;
-
-/// Fail closed. A file that did not decode, a peak of zero, or an RMS under
-/// [voiceSilenceRms] is not sent. HyperOS has delivered a valid AAC of digital
-/// zeros; length alone is not enough.
+/// Fail closed only for a file that did not decode or a peak of zero.
+/// Quiet speech is sent. An RMS floor near 0.01 rejected normal takes on the Xiaomi.
 String? voiceTakeRejection({
   required int byteLength,
   required int elapsedMs,
@@ -109,7 +104,7 @@ String? voiceTakeRejection({
 }) {
   if (elapsedMs < voiceMinimumMs) return 'too_short';
   if (byteLength < voiceMinimumBytes) return 'empty';
-  if (!decoded || maxAbs <= 0 || rms < voiceSilenceRms) return 'silent';
+  if (rms.isNaN || !decoded || maxAbs <= 0) return 'silent';
   return null;
 }
 
