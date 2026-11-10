@@ -13,7 +13,8 @@ import '../audio_prep.dart';
 import '../voice_io.dart';
 
 /// Hidden diagnostic. Records three seconds through the same `record` /
-/// `just_audio` path as a voice note and shows whether that take would be sent.
+/// `just_audio` path as a voice note, decodes the file, and plays the bytes
+/// that would be sent, so a broken container is heard here too.
 class MicTestPage extends StatefulWidget {
   const MicTestPage({super.key});
 
@@ -76,7 +77,8 @@ class _MicTestPageState extends State<MicTestPage> {
         return;
       }
       final directory = await getTemporaryDirectory();
-      final path = p.join(directory.path, 'hoobird-mic-test.m4a');
+      final format = await VoiceIo.format();
+      final path = p.join(directory.path, 'hoobird-mic-test.${format.extension}');
       _path = path;
       await VoiceIo.start(path);
       await Future<void>.delayed(const Duration(seconds: 3));
@@ -104,23 +106,21 @@ class _MicTestPageState extends State<MicTestPage> {
         'container=${take.container}',
         'mime=${take.mime}',
         'elapsedMs=${take.elapsedMs}',
+        'durationMs=${take.durationMs}',
         'bytes=$length',
-        'peak=${take.maxAbs}',
-        'peakRatio=${take.rms}',
+        'livePeak=${take.pcmMaxAbs}',
         'fileDecoded=${take.fileDecoded}',
-        'fileMax=${take.fileMaxAbs}',
-        'fileRms=${take.fileRms}',
-        'gateMax=${take.maxAbs}',
-        'gateRms=${take.rms}',
-        'decoded=${take.decoded}',
+        'filePeak=${take.fileMaxAbs}',
+        'fileRms=${take.fileRms.toStringAsFixed(4)}',
+        'waveformBars=${take.waveform.length}',
       ].join('\n');
       await VoiceIo.log('mictest $decision');
       if (!mounted) return;
       setState(() {
         _source = take.source;
         _rate = take.sampleRate;
-        _maxAbs = take.pcmMaxAbs;
-        _rms = take.pcmRms;
+        _maxAbs = take.fileMaxAbs;
+        _rms = take.fileRms;
         _elapsed = take.elapsedMs;
         _report = report;
       });
@@ -135,7 +135,12 @@ class _MicTestPageState extends State<MicTestPage> {
     final path = _path;
     if (path == null || !File(path).existsSync()) return;
     try {
-      await VoiceIo.play(path, 1);
+      var playable = path;
+      if (path.endsWith('.m4a')) {
+        playable = p.join(p.dirname(path), 'hoobird-mic-test-sent.m4a');
+        await File(playable).writeAsBytes(stripMp4Metadata(await File(path).readAsBytes()), flush: true);
+      }
+      await VoiceIo.play(playable, 1);
     } catch (exc) {
       if (mounted) setState(() => _report = '$_report\nWiedergabe fehlgeschlagen: $exc');
     }
@@ -160,8 +165,8 @@ class _MicTestPageState extends State<MicTestPage> {
           Text('Quelle $_source'),
           Text('Abtastrate $_rate Hz'),
           Text('Zeit $_elapsed ms'),
-          Text('Pegelspitze $_maxAbs'),
-          Text('RMS $_rms'),
+          Text('Pegelspitze $_maxAbs (nach dem Stopp aus der Datei dekodiert)'),
+          Text('RMS ${_rms.toStringAsFixed(4)}'),
           const SizedBox(height: 16),
           FilledButton(
             onPressed: _busy ? null : _record,

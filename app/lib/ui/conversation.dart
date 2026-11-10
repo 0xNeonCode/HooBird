@@ -25,6 +25,7 @@ import '../voice_meter.dart';
 import 'delivery.dart';
 import 'image_view.dart';
 import 'shell.dart';
+import 'voice_bubble.dart';
 import 'voice_hold.dart';
 
 class ConversationPage extends StatefulWidget {
@@ -56,7 +57,11 @@ class _ConversationPageState extends State<ConversationPage> {
   String? _previewPath;
   final _levels = <double>[];
   final _meter = VoiceMeter();
-  String? _playingPath;
+  String? _playingEventId;
+  String? _loadingEventId;
+  final _playFiles = <String, String>{};
+  final _waveforms = <String, List<double>>{};
+  final _playDurations = <String, int>{};
   var _playing = false;
   var _playPos = 0;
   var _playDur = 0;
@@ -144,7 +149,8 @@ class _ConversationPageState extends State<ConversationPage> {
     if (event['kind'] == 'playback') {
       setState(() {
         if (event['positionMs'] is int) _playPos = event['positionMs'] as int;
-        if (event['durationMs'] is int) _playDur = event['durationMs'] as int;
+        if (event['durationMs'] is int && (event['durationMs'] as int) > 0) _playDur = event['durationMs'] as int;
+        if (event['playing'] is bool) _playing = event['playing'] as bool;
         if (event['completed'] == true) _playing = false;
       });
     }
@@ -355,7 +361,8 @@ class _ConversationPageState extends State<ConversationPage> {
         return false;
       }
       final directory = await getTemporaryDirectory();
-      final path = p.join(directory.path, 'hoobird-voice-${DateTime.now().microsecondsSinceEpoch}.m4a');
+      final format = await VoiceIo.format();
+      final path = p.join(directory.path, 'hoobird-voice-${DateTime.now().microsecondsSinceEpoch}.${format.extension}');
       // Mark recording before start so the first amplitude tick is not dropped.
       _meter.recording = true;
       _meter.reset();
@@ -449,7 +456,7 @@ class _ConversationPageState extends State<ConversationPage> {
       );
       unawaited(
         VoiceIo.log(
-          'take reason=${reason ?? 'accept'} bytes=$length elapsed=$elapsed source=${take.source} rate=${take.sampleRate} container=${take.container} pcmMax=${take.pcmMaxAbs} pcmRms=${take.pcmRms} fileMax=${take.fileMaxAbs} fileRms=${take.fileRms} fileDecoded=${take.fileDecoded}',
+          'take reason=${reason ?? 'accept'} bytes=$length elapsed=$elapsed durationMs=${take.durationMs} source=${take.source} container=${take.container} livePeak=${take.pcmMaxAbs} filePeak=${take.fileMaxAbs} fileRms=${take.fileRms} fileDecoded=${take.fileDecoded}',
         ),
       );
       if (reason != null) {
@@ -470,19 +477,17 @@ class _ConversationPageState extends State<ConversationPage> {
       final Uint8List payload;
       final String name;
       final String mime;
-      if (take.container == 'wav') {
+      if (take.container == 'ogg') {
+        if (!isOggFile(raw)) throw AudioPrepException('Die Aufnahme ist kein gültiges Opus. Sie wurde nicht gesendet.');
         payload = raw;
-        name = 'sprachnachricht.wav';
-        mime = 'audio/wav';
-      } else if (take.container == 'webm') {
-        payload = raw;
-        name = 'sprachnachricht.webm';
-        mime = 'audio/webm';
+        name = 'sprachnachricht.ogg';
+        mime = 'audio/ogg';
       } else {
         payload = stripMp4Metadata(raw);
         name = 'sprachnachricht.m4a';
         mime = 'audio/mp4';
       }
+      final duration = take.durationMs > 0 ? take.durationMs : elapsed;
       if (!mounted) return;
       setState(() {
         _recording = false;
@@ -495,9 +500,15 @@ class _ConversationPageState extends State<ConversationPage> {
           bytes: payload,
           name: name,
           mimeType: mime,
-          duration: elapsed,
+          duration: duration,
         ),
-        extraContent: {'org.matrix.msc3245.voice': <String, dynamic>{}},
+        extraContent: {
+          'org.matrix.msc3245.voice': <String, dynamic>{},
+          'org.matrix.msc1767.audio': <String, dynamic>{
+            'duration': duration,
+            'waveform': take.waveform,
+          },
+        },
         inReplyTo: _reply,
       );
       if (file.existsSync()) file.deleteSync();
@@ -526,29 +537,58 @@ class _ConversationPageState extends State<ConversationPage> {
     }
   }
 
-  Future<void> _togglePlay(String path) async {
+  Future<void> _togglePlay(Event event) async {
+    final id = event.eventId;
     try {
-      if (_playing && _playingPath == path) {
-        await VoiceIo.pause();
-        if (mounted) setState(() => _playing = false);
+      if (_playingEventId == id) {
+        if (_playing) {
+          await VoiceIo.pause();
+          if (mounted) setState(() => _playing = false);
+        } else {
+          await VoiceIo.resume();
+          if (mounted) setState(() => _playing = true);
+        }
         return;
       }
-      if (_playingPath == path && !_playing) {
-        await VoiceIo.resume();
-        if (mounted) setState(() => _playing = true);
-        return;
-      }
+      setState(() => _loadingEventId = id);
+      final path = await _materialize(event);
       final duration = await VoiceIo.play(path, _speed);
       if (!mounted) return;
       setState(() {
-        _playingPath = path;
+        _playingEventId = id;
         _playing = true;
-        _playDur = duration;
+        _playDur = duration > 0 ? duration : (_playDurations[id] ?? 0);
         _playPos = 0;
       });
     } on PlatformException catch (exc) {
       if (mounted) setState(() => _error = 'Wiedergabe nicht möglich: ${exc.message ?? exc.code}');
+    } catch (exc) {
+      if (mounted) setState(() => _error = 'Wiedergabe nicht möglich: $exc');
+    } finally {
+      if (mounted && _loadingEventId == id) setState(() => _loadingEventId = null);
     }
+  }
+
+  Future<void> _seekVoice(Event event, double fraction) async {
+    if (_playingEventId != event.eventId || _playDur <= 0) return;
+    final target = (_playDur * fraction).round();
+    setState(() => _playPos = target);
+    await VoiceIo.seek(target);
+  }
+
+  List<double> _voiceLevels(Event event) {
+    final cached = _waveforms[event.eventId];
+    if (cached != null) return cached;
+    return waveformFromContent(event.content);
+  }
+
+  int _voiceDuration(Event event) {
+    final audio = event.content['org.matrix.msc1767.audio'];
+    final fromAudio = audio is Map ? audio['duration'] : null;
+    final known = _playDurations[event.eventId];
+    if (known != null && known > 0) return known;
+    if (fromAudio is num && fromAudio > 0) return fromAudio.toInt();
+    return event.infoMap.tryGet<int>('duration') ?? 0;
   }
 
   Future<void> _cycleSpeed() async {
@@ -563,11 +603,28 @@ class _ConversationPageState extends State<ConversationPage> {
     }
   }
 
-  Future<String?> _materialize(Event event) async {
+  /// Downloads and decrypts once per event. MP4 notes sent before the offset
+  /// fix are repaired here so they play with sound.
+  Future<String> _materialize(Event event) async {
+    final known = _playFiles[event.eventId];
+    if (known != null && File(known).existsSync()) return known;
     final file = await event.downloadAndDecryptAttachment();
+    var bytes = file.bytes;
+    final ogg = isOggFile(bytes);
+    if (!ogg) bytes = repairMp4ChunkOffsets(bytes);
     final directory = await getTemporaryDirectory();
-    final path = p.join(directory.path, 'hoobird-play-${event.eventId.hashCode}.m4a');
-    await File(path).writeAsBytes(file.bytes, flush: true);
+    final path = p.join(directory.path, 'hoobird-play-${event.eventId.hashCode}.${ogg ? 'ogg' : 'm4a'}');
+    await File(path).writeAsBytes(bytes, flush: true);
+    _playFiles[event.eventId] = path;
+    final heard = await VoiceIo.analyze(path);
+    if (mounted && heard.decoded) {
+      setState(() {
+        if (waveformFromContent(event.content).isEmpty) {
+          _waveforms[event.eventId] = [for (final peak in heard.peaks) waveformLevel(peak)];
+        }
+        if (heard.durationMs > 0) _playDurations[event.eventId] = heard.durationMs;
+      });
+    }
     return path;
   }
 
@@ -1135,17 +1192,20 @@ class _ConversationPageState extends State<ConversationPage> {
                                         : null,
                                   )
                                 else if (event.messageType == MessageTypes.Audio)
-                                  _AudioBubble(
-                                    label: _clock(event.infoMap.tryGet<int>('duration') ?? 0),
-                                    playing: _playing && _playingPath != null && _playingPath!.contains('${event.eventId.hashCode}'),
-                                    progress: _playingPath != null && _playingPath!.contains('${event.eventId.hashCode}')
-                                        ? '${_clock(_playPos)} / ${_clock(_playDur)} · ${_speed}x'
-                                        : 'Tippen zum Abspielen · ${_speed}x',
-                                    onPlay: () async {
-                                      final path = await _materialize(event);
-                                      if (path != null) await _togglePlay(path);
-                                    },
+                                  VoiceMessageBubble(
+                                    key: ValueKey('voice-${event.eventId}'),
+                                    levels: _voiceLevels(event),
+                                    durationMs: _playingEventId == event.eventId && _playDur > 0
+                                        ? _playDur
+                                        : _voiceDuration(event),
+                                    positionMs: _playingEventId == event.eventId ? _playPos : 0,
+                                    active: _playingEventId == event.eventId,
+                                    playing: _playing && _playingEventId == event.eventId,
+                                    loading: _loadingEventId == event.eventId,
+                                    speed: _speed,
+                                    onPlay: () => _togglePlay(event),
                                     onSpeed: _cycleSpeed,
+                                    onSeek: (fraction) => _seekVoice(event, fraction),
                                   )
                                 else
                                   Text(_visibleText(event)),
@@ -1368,40 +1428,6 @@ Future<Map<String, Object?>> _encryptReaction(Room room, Map<String, Object?> co
 String _visibleText(Event event) {
   final lines = event.body.split('\n').where((line) => !line.startsWith('>')).join('\n').trim();
   return lines.isEmpty ? event.body : lines;
-}
-
-class _AudioBubble extends StatelessWidget {
-  const _AudioBubble({
-    required this.label,
-    required this.playing,
-    required this.progress,
-    required this.onPlay,
-    required this.onSpeed,
-  });
-
-  final String label;
-  final bool playing;
-  final String progress;
-  final VoidCallback onPlay;
-  final VoidCallback onSpeed;
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text('Sprachnachricht'),
-        Text(label),
-        Text(progress),
-        Wrap(
-          children: [
-            TextButton(onPressed: onPlay, child: Text(playing ? 'Pause' : 'Abspielen')),
-            TextButton(onPressed: onSpeed, child: const Text('Tempo')),
-          ],
-        ),
-      ],
-    );
-  }
 }
 
 class _ImageBubble extends StatelessWidget {

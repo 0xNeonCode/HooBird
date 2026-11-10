@@ -68,6 +68,19 @@ class MainActivity : FlutterActivity() {
                     Log.i("HooBirdVoice", "ui ${call.argument<String>("message")}")
                     result.success(null)
                 }
+                "sdk" -> result.success(Build.VERSION.SDK_INT)
+                "analyze" -> {
+                    val path = call.argument<String>("path")
+                    val buckets = call.argument<Int>("buckets") ?: 64
+                    if (path.isNullOrEmpty()) {
+                        result.error("analyze_failed", "Kein Pfad.", null)
+                    } else {
+                        Thread {
+                            val report = VoiceAnalyzer.analyze(path, buckets)
+                            runOnUiThread { result.success(report) }
+                        }.start()
+                    }
+                }
                 else -> result.notImplemented()
             }
         }
