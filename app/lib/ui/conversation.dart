@@ -25,6 +25,7 @@ import '../voice_meter.dart';
 import 'delivery.dart';
 import 'image_view.dart';
 import 'shell.dart';
+import 'timeline_follow.dart';
 import 'voice_bubble.dart';
 import 'voice_hold.dart';
 
@@ -38,11 +39,18 @@ class ConversationPage extends StatefulWidget {
   State<ConversationPage> createState() => _ConversationPageState();
 }
 
-class _ConversationPageState extends State<ConversationPage> {
+class _ConversationPageState extends State<ConversationPage> with WidgetsBindingObserver {
   final _input = TextEditingController();
   final _anchors = <String, GlobalKey>{};
   final _items = ItemScrollController();
+  final _positions = ItemPositionsListener.create();
   List<String> _shownIds = const [];
+  StreamSubscription<SyncUpdate>? _syncSub;
+  var _foreground = true;
+  var _atNewest = true;
+  var _unseen = 0;
+  var _loadingHistory = false;
+  var _composerEmpty = true;
   final _images = <String, Future<Uint8List?>>{};
   final _selected = <String>{};
   final _search = TextEditingController();
@@ -75,8 +83,17 @@ class _ConversationPageState extends State<ConversationPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _foreground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
     _open();
     _input.addListener(_onComposerChanged);
+    _positions.itemPositions.addListener(_onPositions);
+    // Receipts, typing and membership arrive as sync updates, not as
+    // timeline events, so the timeline callback alone misses them.
+    _syncSub = widget.room.client.onSync.stream.where((sync) => sync.rooms?.join?[widget.room.id] != null).listen((_) {
+      if (mounted) setState(() {});
+    });
     VoiceIo.addListener(_onVoiceEvent);
     if (VoiceIo.supported) unawaited(VoiceIo.ensureListening());
   }
@@ -97,7 +114,83 @@ class _ConversationPageState extends State<ConversationPage> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed;
+    if (_foreground) _markRead();
+  }
+
+  void _onPositions() {
+    final positions = [
+      for (final item in _positions.itemPositions.value) (index: item.index, leadingEdge: item.itemLeadingEdge),
+    ];
+    final atNewest = showsNewest(positions);
+    if (atNewest != _atNewest || (atNewest && _unseen > 0)) {
+      setState(() {
+        _atNewest = atNewest;
+        if (atNewest) _unseen = 0;
+      });
+    }
+    final oldestShown = _shownIds.length - 1;
+    if (oldestShown >= 0 && positions.any((item) => item.index >= oldestShown - 2)) {
+      unawaited(_loadOlder());
+    }
+  }
+
+  Future<void> _loadOlder() async {
+    final timeline = _timeline;
+    if (timeline == null || _loadingHistory || !timeline.canRequestHistory || _search.text.isNotEmpty) return;
+    setState(() => _loadingHistory = true);
+    try {
+      await timeline.requestHistory();
+    } catch (_) {
+    } finally {
+      if (mounted) setState(() => _loadingHistory = false);
+    }
+  }
+
+  void _scrollToNewest() {
+    setState(() => _unseen = 0);
+    if (!_items.isAttached) return;
+    _items.scrollTo(index: 0, alignment: 0, duration: const Duration(milliseconds: 250), curve: Curves.easeOut);
+  }
+
+  /// Keeps the chat glued to the bottom for new messages, and keeps the
+  /// message being read in place when the user has scrolled up.
+  void _followNewest(List<String> shownIds) {
+    final added = addedAtNewest(_shownIds, shownIds);
+    if (added == 0 || _search.text.isNotEmpty) return;
+    final timeline = _timeline;
+    final mine =
+        timeline != null &&
+        shownIds.take(added).any((id) {
+          final event = _eventById(id);
+          return event != null && event.senderId == widget.room.client.userID;
+        });
+    if (mine) {
+      _unseen = 0;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _items.isAttached) _items.jumpTo(index: 0);
+      });
+      return;
+    }
+    if (_atNewest) return;
+    _unseen += added;
+    final anchor = _positions.itemPositions.value
+        .where((item) => item.itemTrailingEdge > 0 && item.itemLeadingEdge < 1)
+        .fold<ItemPosition?>(null, (best, item) => best == null || item.index < best.index ? item : best);
+    if (anchor == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _items.isAttached) {
+        _items.jumpTo(index: anchor.index + added, alignment: anchor.itemLeadingEdge);
+      }
+    });
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _positions.itemPositions.removeListener(_onPositions);
+    unawaited(_syncSub?.cancel());
     VoiceIo.removeListener(_onVoiceEvent);
     if (_recording) {
       unawaited(VoiceIo.stop().then<void>((_) {}, onError: (_, _) {}));
@@ -119,6 +212,8 @@ class _ConversationPageState extends State<ConversationPage> {
   }
 
   void _onComposerChanged() {
+    final empty = _input.text.trim().isEmpty;
+    if (empty != _composerEmpty && mounted) setState(() => _composerEmpty = empty);
     if (!widget.controller.sendTyping) {
       if (_wasTyping) {
         _wasTyping = false;
@@ -156,17 +251,21 @@ class _ConversationPageState extends State<ConversationPage> {
     }
   }
 
+  /// Only while the chat is actually on screen: a background sync or a locked
+  /// phone must not tell the other side a message was read.
   Future<void> _markRead() async {
-    final latest = _messages.isEmpty ? null : _messages.last;
+    if (!_foreground) return;
+    final latest = _messages.reversed
+        .where((event) => event.status == EventStatus.synced || event.status == EventStatus.sent)
+        .firstOrNull;
     if (latest == null || latest.eventId == _markedEventId) return;
     _markedEventId = latest.eventId;
     try {
       final plan = receiptPlan(sendReceipts: widget.controller.sendReceipts);
-      await _timeline?.setReadMarker(
-        eventId: latest.eventId,
-        public: plan.publicRead,
-      );
-    } catch (_) {}
+      await _timeline?.setReadMarker(eventId: latest.eventId, public: plan.publicRead);
+    } catch (_) {
+      if (_markedEventId == latest.eventId) _markedEventId = '';
+    }
   }
 
   GlobalKey _anchor(String eventId) => _anchors.putIfAbsent(eventId, GlobalKey.new);
@@ -201,6 +300,46 @@ class _ConversationPageState extends State<ConversationPage> {
       if (event.eventId == eventId) return event;
     }
     return null;
+  }
+
+  Future<void> _attachMenu() async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.image_outlined),
+              title: const Text('Bild aus der Galerie'),
+              subtitle: const Text('GPS wird vor dem Senden entfernt. Text im Feld wird zur Beschriftung.'),
+              onTap: () => Navigator.pop(context, 'gallery'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_camera_outlined),
+              title: const Text('Foto aufnehmen'),
+              subtitle: const Text('GPS wird vor dem Senden entfernt. Text im Feld wird zur Beschriftung.'),
+              onTap: () => Navigator.pop(context, 'camera'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.alternate_email),
+              title: const Text('Mitglied erwähnen'),
+              onTap: () => Navigator.pop(context, 'mention'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted) return;
+    switch (choice) {
+      case 'gallery':
+        await _sendImage(ImageSource.gallery);
+      case 'camera':
+        await _sendImage(ImageSource.camera);
+      case 'mention':
+        await _mention();
+    }
   }
 
   Future<void> _sendImage(ImageSource source) async {
@@ -271,18 +410,9 @@ class _ConversationPageState extends State<ConversationPage> {
       // with the room's existing Megolm session and send m.room.encrypted
       // with no cleartext relation.
       final payload = await _encryptReaction(room, {
-        'm.relates_to': {
-          'rel_type': RelationshipTypes.reaction,
-          'event_id': event.eventId,
-          'key': emoji,
-        },
+        'm.relates_to': {'rel_type': RelationshipTypes.reaction, 'event_id': event.eventId, 'key': emoji},
       });
-      await room.client.sendMessage(
-        room.id,
-        EventTypes.Encrypted,
-        room.client.generateUniqueTransactionId(),
-        payload,
-      );
+      await room.client.sendMessage(room.id, EventTypes.Encrypted, room.client.generateUniqueTransactionId(), payload);
     } catch (exc) {
       if (mounted) setState(() => _error = 'Reaktion abgelehnt: $exc');
     }
@@ -496,18 +626,10 @@ class _ConversationPageState extends State<ConversationPage> {
         _error = null;
       });
       await widget.room.sendFileEvent(
-        MatrixAudioFile(
-          bytes: payload,
-          name: name,
-          mimeType: mime,
-          duration: duration,
-        ),
+        MatrixAudioFile(bytes: payload, name: name, mimeType: mime, duration: duration),
         extraContent: {
           'org.matrix.msc3245.voice': <String, dynamic>{},
-          'org.matrix.msc1767.audio': <String, dynamic>{
-            'duration': duration,
-            'waveform': take.waveform,
-          },
+          'org.matrix.msc1767.audio': <String, dynamic>{'duration': duration, 'waveform': take.waveform},
         },
         inReplyTo: _reply,
       );
@@ -592,7 +714,11 @@ class _ConversationPageState extends State<ConversationPage> {
   }
 
   Future<void> _cycleSpeed() async {
-    final next = _speed == 1 ? 1.5 : _speed == 1.5 ? 2.0 : 1.0;
+    final next = _speed == 1
+        ? 1.5
+        : _speed == 1.5
+        ? 2.0
+        : 1.0;
     setState(() => _speed = next);
     if (_playing) {
       try {
@@ -663,10 +789,7 @@ class _ConversationPageState extends State<ConversationPage> {
               subtitle: Text('Das ist keine Kopie des Originalereignisses. Bilder und Sprachnachrichten bleiben hier.'),
             ),
             for (final room in targets)
-              ListTile(
-                title: Text(room.getLocalizedDisplayname()),
-                onTap: () => Navigator.pop(context, room),
-              ),
+              ListTile(title: Text(room.getLocalizedDisplayname()), onTap: () => Navigator.pop(context, room)),
           ],
         ),
       ),
@@ -728,7 +851,10 @@ class _ConversationPageState extends State<ConversationPage> {
     );
     if (id == null) return;
     final next = mentionInsertion(current: _input.text, userId: id);
-    _input.value = TextEditingValue(text: next, selection: TextSelection.collapsed(offset: next.length));
+    _input.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(offset: next.length),
+    );
   }
 
   Future<void> _report() async {
@@ -803,9 +929,9 @@ class _ConversationPageState extends State<ConversationPage> {
         _selected.clear();
         _error = null;
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Meldung gespeichert. Eltern sehen sie nicht.')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Meldung gespeichert. Eltern sehen sie nicht.')));
     } on PolicyException catch (exc) {
       if (mounted) setState(() => _error = exc.message);
     }
@@ -876,7 +1002,10 @@ class _ConversationPageState extends State<ConversationPage> {
     );
     return (
       readers: readers,
-      waiting: [for (final id in others) if (!readers.contains(id)) id],
+      waiting: [
+        for (final id in others)
+          if (!readers.contains(id)) id,
+      ],
       everyone: everyoneJoinedHasRead(
         messageIndex: messageIndex,
         receiptIndexByMember: indexes,
@@ -908,10 +1037,7 @@ class _ConversationPageState extends State<ConversationPage> {
   Future<void> _messageInfo(Event event) async {
     final mine = event.senderId == widget.room.client.userID;
     final coverage = _readCoverage(event);
-    final state = outboundDelivery(
-      status: event.status,
-      showRead: widget.controller.sendReceipts && coverage.everyone,
-    );
+    final state = outboundDelivery(status: event.status, showRead: widget.controller.sendReceipts && coverage.everyone);
     if (!mounted) return;
     await showModalBottomSheet<void>(
       context: context,
@@ -936,7 +1062,8 @@ class _ConversationPageState extends State<ConversationPage> {
                     ReaderLineKind.waiting => _memberName(line.userId ?? ''),
                   }),
                   subtitle: Text(switch (line.kind) {
-                    ReaderLineKind.off => 'Du sendest keine öffentliche Quittung m.read und siehst nicht, wer gelesen hat.',
+                    ReaderLineKind.off =>
+                      'Du sendest keine öffentliche Quittung m.read und siehst nicht, wer gelesen hat.',
                     ReaderLineKind.none => 'Noch keine öffentliche Quittung m.read.',
                     ReaderLineKind.read => 'Gelesen',
                     ReaderLineKind.waiting => 'Noch nicht',
@@ -1006,9 +1133,7 @@ class _ConversationPageState extends State<ConversationPage> {
                 },
               ),
             ListTile(
-              title: Text(
-                widget.room.pinnedEventIds.contains(event.eventId) ? 'Nicht mehr anheften' : 'Anheften',
-              ),
+              title: Text(widget.room.pinnedEventIds.contains(event.eventId) ? 'Nicht mehr anheften' : 'Anheften'),
               onTap: () {
                 Navigator.pop(context);
                 _pin(event);
@@ -1057,7 +1182,10 @@ class _ConversationPageState extends State<ConversationPage> {
             return display.body.toLowerCase().contains(query);
           }).toList();
     final typing = room.typingUsers.where((user) => user.id != room.client.userID).isNotEmpty;
-    _shownIds = [for (final event in events) event.eventId];
+    final shown = events.reversed.toList();
+    final shownIds = [for (final event in shown) event.eventId];
+    _followNewest(shownIds);
+    _shownIds = shownIds;
     return Scaffold(
       appBar: AppBar(
         title: Column(
@@ -1069,16 +1197,8 @@ class _ConversationPageState extends State<ConversationPage> {
         ),
         actions: [
           if (_selected.isNotEmpty) ...[
-            IconButton(
-              tooltip: 'Auswahl weiterleiten',
-              onPressed: _forward,
-              icon: const Icon(Icons.forward),
-            ),
-            IconButton(
-              tooltip: 'Auswahl melden',
-              onPressed: _report,
-              icon: const Icon(Icons.flag_outlined),
-            ),
+            IconButton(tooltip: 'Auswahl weiterleiten', onPressed: _forward, icon: const Icon(Icons.forward)),
+            IconButton(tooltip: 'Auswahl melden', onPressed: _report, icon: const Icon(Icons.flag_outlined)),
           ],
           IconButton(
             tooltip: room.isDirectChat ? 'Kontakt blockieren' : 'Gruppe',
@@ -1097,9 +1217,7 @@ class _ConversationPageState extends State<ConversationPage> {
           if (!room.encrypted)
             MaterialBanner(
               content: const Text('Dieser Raum ist nicht verschlüsselt. HooBird erwartet Megolm.'),
-              actions: [
-                TextButton(onPressed: () {}, child: const Text('Hinweis')),
-              ],
+              actions: [TextButton(onPressed: () {}, child: const Text('Hinweis'))],
             ),
           if (_searching)
             Padding(
@@ -1108,7 +1226,8 @@ class _ConversationPageState extends State<ConversationPage> {
                 controller: _search,
                 decoration: const InputDecoration(
                   hintText: 'Geladene Nachrichten',
-                  helperText: 'Nur der bereits geladene Ausschnitt. Ältere verschlüsselte Nachrichten stehen hier nicht.',
+                  helperText:
+                      'Nur der bereits geladene Ausschnitt. Ältere verschlüsselte Nachrichten stehen hier nicht.',
                 ),
                 onChanged: (_) => setState(() {}),
               ),
@@ -1116,153 +1235,183 @@ class _ConversationPageState extends State<ConversationPage> {
           Expanded(
             child: timeline == null
                 ? const Center(child: CircularProgressIndicator())
-                : ScrollablePositionedList.builder(
-                    itemScrollController: _items,
-                    padding: const EdgeInsets.all(16),
-                    itemCount: events.length,
-                    itemBuilder: (context, index) {
-                      final original = events[index];
-                      final event = original.getDisplayEvent(timeline);
-                      final mine = original.senderId == room.client.userID;
-                      final undecrypted =
-                          event.type == EventTypes.Encrypted || event.messageType == MessageTypes.BadEncrypted;
-                      final edited = original.hasAggregatedEvents(timeline, RelationshipTypes.edit);
-                      final replyId = event.inReplyToEventId();
-                      final reply = replyId == null ? null : _eventById(replyId);
-                      final reactions = original
-                          .aggregatedEvents(timeline, RelationshipTypes.reaction)
-                          .where((reaction) => reaction.status != EventStatus.error);
-                      return Align(
-                        key: _anchor(original.eventId),
-                        alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
-                        child: GestureDetector(
-                          onLongPress: () => _actions(original),
-                          onTap: _selected.isEmpty
-                              ? null
-                              : () => setState(() {
-                                  if (!_selected.add(original.eventId)) _selected.remove(original.eventId);
-                                }),
-                          child: Container(
-                            margin: const EdgeInsets.only(bottom: 8),
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                            constraints: const BoxConstraints(maxWidth: 320),
-                            decoration: BoxDecoration(
-                              color: mine ? scheme.primary.withValues(alpha: 0.22) : scheme.surfaceContainerHighest,
-                              borderRadius: BorderRadius.circular(18),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                if (replyId != null)
-                                  TextButton(
-                                    onPressed: () => _jump(replyId),
-                                    child: Text(
-                                      reply == null
-                                          ? 'Antwort auf eine Nachricht außerhalb dieses Ausschnitts'
-                                          : 'Antwort auf: ${_visibleText(reply.getDisplayEvent(timeline))}',
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                  ),
-                                if (_selected.contains(original.eventId))
-                                  const Text('Ausgewählt'),
-                                if (room.pinnedEventIds.contains(original.eventId) && !original.redacted)
-                                  Text('Angeheftet', style: Theme.of(context).textTheme.labelSmall),
-                                if (original.redacted)
-                                  const Text(
-                                    'Gelöscht. Eine schon gesehene oder abfotografierte Kopie bleibt bei den anderen.',
-                                  )
-                                else if (undecrypted)
-                                  const Text('Verschlüsselt · Schlüssel auf diesem Gerät nicht vorhanden')
-                                else if (event.messageType == MessageTypes.Image)
-                                  _ImageBubble(
-                                    bytes: _imageBytes(event),
-                                    caption: event.body,
-                                    onOpen: _selected.isEmpty
-                                        ? (data) {
-                                            Navigator.of(context).push(
-                                              MaterialPageRoute<void>(
-                                                builder: (context) => ImageViewerPage(
-                                                  bytes: data,
-                                                  allowExport: !widget.controller.hideNotificationContent,
+                : Stack(
+                    children: [
+                      ScrollablePositionedList.builder(
+                        itemScrollController: _items,
+                        itemPositionsListener: _positions,
+                        reverse: true,
+                        padding: const EdgeInsets.all(16),
+                        itemCount: shown.length + (_loadingHistory ? 1 : 0),
+                        itemBuilder: (context, index) {
+                          if (index >= shown.length) {
+                            return const Padding(
+                              padding: EdgeInsets.all(12),
+                              child: Center(
+                                child: SizedBox.square(dimension: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+                              ),
+                            );
+                          }
+                          final original = shown[index];
+                          final event = original.getDisplayEvent(timeline);
+                          final mine = original.senderId == room.client.userID;
+                          final undecrypted =
+                              event.type == EventTypes.Encrypted || event.messageType == MessageTypes.BadEncrypted;
+                          final edited = original.hasAggregatedEvents(timeline, RelationshipTypes.edit);
+                          final replyId = event.inReplyToEventId();
+                          final reply = replyId == null ? null : _eventById(replyId);
+                          final reactions = original
+                              .aggregatedEvents(timeline, RelationshipTypes.reaction)
+                              .where((reaction) => reaction.status != EventStatus.error);
+                          return Align(
+                            key: _anchor(original.eventId),
+                            alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+                            child: GestureDetector(
+                              onLongPress: () => _actions(original),
+                              onTap: _selected.isEmpty
+                                  ? null
+                                  : () => setState(() {
+                                      if (!_selected.add(original.eventId)) _selected.remove(original.eventId);
+                                    }),
+                              child: Container(
+                                margin: const EdgeInsets.only(bottom: 8),
+                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                                constraints: const BoxConstraints(maxWidth: 320),
+                                decoration: BoxDecoration(
+                                  color: mine ? scheme.primary.withValues(alpha: 0.22) : scheme.surfaceContainerHighest,
+                                  borderRadius: BorderRadius.circular(18),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    if (replyId != null)
+                                      TextButton(
+                                        onPressed: () => _jump(replyId),
+                                        child: Text(
+                                          reply == null
+                                              ? 'Antwort auf eine Nachricht außerhalb dieses Ausschnitts'
+                                              : 'Antwort auf: ${_visibleText(reply.getDisplayEvent(timeline))}',
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                    if (_selected.contains(original.eventId)) const Text('Ausgewählt'),
+                                    if (room.pinnedEventIds.contains(original.eventId) && !original.redacted)
+                                      Text('Angeheftet', style: Theme.of(context).textTheme.labelSmall),
+                                    if (original.redacted)
+                                      const Text(
+                                        'Gelöscht. Eine schon gesehene oder abfotografierte Kopie bleibt bei den anderen.',
+                                      )
+                                    else if (undecrypted)
+                                      const Text('Verschlüsselt · Schlüssel auf diesem Gerät nicht vorhanden')
+                                    else if (event.messageType == MessageTypes.Image)
+                                      _ImageBubble(
+                                        bytes: _imageBytes(event),
+                                        caption: event.body,
+                                        onOpen: _selected.isEmpty
+                                            ? (data) {
+                                                Navigator.of(context).push(
+                                                  MaterialPageRoute<void>(
+                                                    builder: (context) => ImageViewerPage(
+                                                      bytes: data,
+                                                      allowExport: !widget.controller.hideNotificationContent,
+                                                    ),
+                                                  ),
+                                                );
+                                              }
+                                            : null,
+                                      )
+                                    else if (event.messageType == MessageTypes.Audio)
+                                      VoiceMessageBubble(
+                                        key: ValueKey('voice-${event.eventId}'),
+                                        levels: _voiceLevels(event),
+                                        durationMs: _playingEventId == event.eventId && _playDur > 0
+                                            ? _playDur
+                                            : _voiceDuration(event),
+                                        positionMs: _playingEventId == event.eventId ? _playPos : 0,
+                                        active: _playingEventId == event.eventId,
+                                        playing: _playing && _playingEventId == event.eventId,
+                                        loading: _loadingEventId == event.eventId,
+                                        speed: _speed,
+                                        onPlay: () => _togglePlay(event),
+                                        onSpeed: _cycleSpeed,
+                                        onSeek: (fraction) => _seekVoice(event, fraction),
+                                      )
+                                    else
+                                      Text(_visibleText(event)),
+                                    if (edited && !original.redacted)
+                                      Text('Bearbeitet', style: Theme.of(context).textTheme.labelSmall),
+                                    if (!original.redacted)
+                                      Align(
+                                        alignment: Alignment.centerRight,
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Text(
+                                              _stamp(original.originServerTs),
+                                              style: Theme.of(
+                                                context,
+                                              ).textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                                            ),
+                                            if (mine) ...[
+                                              const SizedBox(width: 4),
+                                              DeliveryMark(
+                                                key: ValueKey('delivery-${original.eventId}'),
+                                                state: outboundDelivery(
+                                                  status: original.status,
+                                                  showRead:
+                                                      widget.controller.sendReceipts &&
+                                                      _readCoverage(original).everyone,
                                                 ),
+                                                blink: _armReadBlink(
+                                                  original.eventId,
+                                                  widget.controller.sendReceipts &&
+                                                      _readCoverage(original).everyone &&
+                                                      (original.status == EventStatus.sent ||
+                                                          original.status == EventStatus.synced),
+                                                ),
+                                                onRetry: () => _retrySend(original),
                                               ),
-                                            );
-                                          }
-                                        : null,
-                                  )
-                                else if (event.messageType == MessageTypes.Audio)
-                                  VoiceMessageBubble(
-                                    key: ValueKey('voice-${event.eventId}'),
-                                    levels: _voiceLevels(event),
-                                    durationMs: _playingEventId == event.eventId && _playDur > 0
-                                        ? _playDur
-                                        : _voiceDuration(event),
-                                    positionMs: _playingEventId == event.eventId ? _playPos : 0,
-                                    active: _playingEventId == event.eventId,
-                                    playing: _playing && _playingEventId == event.eventId,
-                                    loading: _loadingEventId == event.eventId,
-                                    speed: _speed,
-                                    onPlay: () => _togglePlay(event),
-                                    onSpeed: _cycleSpeed,
-                                    onSeek: (fraction) => _seekVoice(event, fraction),
-                                  )
-                                else
-                                  Text(_visibleText(event)),
-                                if (edited && !original.redacted)
-                                  Text('Bearbeitet', style: Theme.of(context).textTheme.labelSmall),
-                                if (!original.redacted)
-                                  Align(
-                                    alignment: Alignment.centerRight,
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Text(
-                                          _stamp(original.originServerTs),
-                                          style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                                            color: scheme.onSurfaceVariant,
-                                          ),
+                                            ],
+                                          ],
                                         ),
-                                        if (mine) ...[
-                                          const SizedBox(width: 4),
-                                          DeliveryMark(
-                                            key: ValueKey('delivery-${original.eventId}'),
-                                            state: outboundDelivery(
-                                              status: original.status,
-                                              showRead: widget.controller.sendReceipts && _readCoverage(original).everyone,
+                                      ),
+                                    if (reactions.isNotEmpty)
+                                      Wrap(
+                                        spacing: 6,
+                                        children: [
+                                          for (final reaction in reactions)
+                                            Text(
+                                              reaction.content
+                                                      .tryGetMap<String, Object?>('m.relates_to')
+                                                      ?.tryGet<String>('key') ??
+                                                  '',
                                             ),
-                                            blink: _armReadBlink(
-                                              original.eventId,
-                                              widget.controller.sendReceipts &&
-                                                  _readCoverage(original).everyone &&
-                                                  (original.status == EventStatus.sent ||
-                                                      original.status == EventStatus.synced),
-                                            ),
-                                            onRetry: () => _retrySend(original),
-                                          ),
                                         ],
-                                      ],
-                                    ),
-                                  ),
-                                if (reactions.isNotEmpty)
-                                  Wrap(
-                                    spacing: 6,
-                                    children: [
-                                      for (final reaction in reactions)
-                                        Text(
-                                          reaction.content
-                                                  .tryGetMap<String, Object?>('m.relates_to')
-                                                  ?.tryGet<String>('key') ??
-                                              '',
-                                        ),
-                                    ],
-                                  ),
-                              ],
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                      if (!_atNewest)
+                        Positioned(
+                          right: 12,
+                          bottom: 12,
+                          child: Badge(
+                            isLabelVisible: _unseen > 0,
+                            label: Text('$_unseen'),
+                            child: FloatingActionButton.small(
+                              heroTag: null,
+                              tooltip: _unseen > 0 ? 'Neue Nachrichten anzeigen' : 'Zur neuesten Nachricht',
+                              onPressed: _scrollToNewest,
+                              child: const Icon(Icons.keyboard_arrow_down),
                             ),
                           ),
                         ),
-                      );
-                    },
+                    ],
                   ),
           ),
           if ((_reply != null || _editing != null) && timeline != null)
@@ -1297,95 +1446,101 @@ class _ConversationPageState extends State<ConversationPage> {
               child: Text(_error!, style: TextStyle(color: scheme.error)),
             ),
           Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-              child: Column(
-                children: [
-                  if (_recording && !_locked)
-                    const Align(
-                      alignment: Alignment.centerRight,
-                      child: Padding(
-                        padding: EdgeInsets.only(right: 4, bottom: 2),
-                        child: Column(
-                          children: [
-                            Icon(Icons.lock_outline, size: 18),
-                            Icon(Icons.keyboard_arrow_up, size: 18),
-                          ],
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+            child: Column(
+              children: [
+                if (_recording && !_locked)
+                  const Align(
+                    alignment: Alignment.centerRight,
+                    child: Padding(
+                      padding: EdgeInsets.only(right: 4, bottom: 2),
+                      child: Column(
+                        children: [Icon(Icons.lock_outline, size: 18), Icon(Icons.keyboard_arrow_up, size: 18)],
+                      ),
+                    ),
+                  ),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    if (!_recording)
+                      IconButton(
+                        key: const ValueKey('composer-attach'),
+                        tooltip: 'Anhängen oder erwähnen',
+                        onPressed: _sending || _editing != null ? null : _attachMenu,
+                        icon: const Icon(Icons.add_circle_outline),
+                      ),
+                    if (_recording)
+                      Expanded(
+                        child: VoiceRecordingChrome(
+                          clock: _clock(_elapsedMs),
+                          levels: List<double>.from(_levels),
+                          locked: _locked,
+                        ),
+                      )
+                    else
+                      Expanded(
+                        child: TextField(
+                          key: const ValueKey('composer-field'),
+                          controller: _input,
+                          minLines: 1,
+                          maxLines: 5,
+                          textCapitalization: TextCapitalization.sentences,
+                          textInputAction: TextInputAction.send,
+                          decoration: InputDecoration(
+                            hintText: _editing != null ? 'Nachricht bearbeiten' : 'Nachricht',
+                            isDense: true,
+                            filled: true,
+                            fillColor: scheme.surfaceContainerHighest,
+                            contentPadding: const EdgeInsets.fromLTRB(16, 12, 4, 12),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(24),
+                              borderSide: BorderSide.none,
+                            ),
+                            suffixIcon: _composerEmpty && _editing == null
+                                ? IconButton(
+                                    tooltip: 'Foto aufnehmen. GPS wird vor dem Senden entfernt.',
+                                    onPressed: _sending ? null : () => _sendImage(ImageSource.camera),
+                                    icon: const Icon(Icons.photo_camera_outlined),
+                                  )
+                                : null,
+                          ),
+                          onSubmitted: (_) => _send(),
                         ),
                       ),
-                    ),
-                  Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  if (!_recording) ...[
-                    IconButton(
-                      tooltip: 'Mitglied erwähnen',
-                      onPressed: _sending || _editing != null ? null : _mention,
-                      icon: const Icon(Icons.alternate_email),
-                    ),
-                    IconButton(
-                      tooltip: 'Bild aus der Galerie. GPS wird vor dem Senden entfernt. Text im Feld wird zur Beschriftung.',
-                      onPressed: _sending || _editing != null ? null : () => _sendImage(ImageSource.gallery),
-                      icon: const Icon(Icons.image_outlined),
-                    ),
-                    IconButton(
-                      tooltip: 'Foto aufnehmen. GPS wird vor dem Senden entfernt. Text im Feld wird zur Beschriftung.',
-                      onPressed: _sending || _editing != null ? null : () => _sendImage(ImageSource.camera),
-                      icon: const Icon(Icons.photo_camera_outlined),
-                    ),
-                  ],
-                  if (_recording)
-                    Expanded(
-                      child: VoiceRecordingChrome(
-                        clock: _clock(_elapsedMs),
-                        levels: List<double>.from(_levels),
-                        locked: _locked,
+                    const SizedBox(width: 4),
+                    if (_recording && _locked) ...[
+                      IconButton(
+                        tooltip: 'Aufnahme verwerfen',
+                        onPressed: _sending ? null : () => _discardVoice(),
+                        icon: const Icon(Icons.delete_outline),
                       ),
-                    )
-                  else
-                    Expanded(
-                      child: TextField(
-                        controller: _input,
-                        minLines: 1,
-                        maxLines: 4,
-                        textInputAction: TextInputAction.send,
-                        decoration: const InputDecoration(hintText: 'Nachricht'),
-                        onSubmitted: (_) => _send(),
+                      FilledButton(
+                        onPressed: _sending ? null : _releaseSend,
+                        child: Text(_sending ? 'Senden…' : 'Senden'),
                       ),
-                    ),
-                  if (_recording && _locked) ...[
-                    IconButton(
-                      tooltip: 'Aufnahme verwerfen',
-                      onPressed: _sending ? null : () => _discardVoice(),
-                      icon: const Icon(Icons.delete_outline),
-                    ),
-                    FilledButton(
-                      onPressed: _sending ? null : _releaseSend,
-                      child: Text(_sending ? 'Senden…' : 'Senden'),
-                    ),
-                  ] else if (VoiceIo.supported)
-                    VoiceMicButton(
-                      key: const ValueKey('voice-mic'),
-                      enabled: !_sending && _editing == null,
-                      elapsedMs: () => _elapsedMs,
-                      onStart: _beginVoice,
-                      onLock: () => setState(() => _locked = true),
-                      onCancel: _discardVoice,
-                      onSend: _releaseSend,
-                      onTooShort: () => _discardVoice(hint: 'Zu kurz. Halte die Taste etwas länger.'),
-                    ),
-                  if (!_recording) ...[
-                    const SizedBox(width: 8),
-                    IconButton.filled(
-                      tooltip: 'Senden',
-                      onPressed: _sending ? null : _send,
-                      icon: const Icon(Icons.send),
-                    ),
+                    ] else if (VoiceIo.supported && (_recording || (_composerEmpty && _editing == null)))
+                      VoiceMicButton(
+                        key: const ValueKey('voice-mic'),
+                        enabled: !_sending && _editing == null,
+                        elapsedMs: () => _elapsedMs,
+                        onStart: _beginVoice,
+                        onLock: () => setState(() => _locked = true),
+                        onCancel: _discardVoice,
+                        onSend: _releaseSend,
+                        onTooShort: () => _discardVoice(hint: 'Zu kurz. Halte die Taste etwas länger.'),
+                      )
+                    else
+                      IconButton.filled(
+                        key: const ValueKey('composer-send'),
+                        tooltip: _editing != null ? 'Änderung speichern' : 'Senden',
+                        onPressed: _sending || _composerEmpty ? null : _send,
+                        icon: Icon(_editing != null ? Icons.check : Icons.send),
+                      ),
                   ],
-                ],
-              ),
-                ],
-              ),
+                ),
+              ],
             ),
+          ),
         ],
       ),
     );
@@ -1408,13 +1563,7 @@ Future<Map<String, Object?>> _encryptReaction(Room room, Map<String, Object?> co
   if (session == null || group == null || senderKey == null || senderKey.isEmpty) {
     throw StateError('Keine Verschlüsselungssitzung für diese Reaktion.');
   }
-  final ciphertext = group.encrypt(
-    jsonEncode({
-      'content': content,
-      'type': EventTypes.Reaction,
-      'room_id': room.id,
-    }),
-  );
+  final ciphertext = group.encrypt(jsonEncode({'content': content, 'type': EventTypes.Reaction, 'room_id': room.id}));
   await keys.storeOutboundGroupSession(room.id, session);
   return {
     'algorithm': AlgorithmTypes.megolmV1AesSha2,
@@ -1448,11 +1597,7 @@ class _ImageBubble extends StatelessWidget {
             future: bytes,
             builder: (context, snapshot) {
               if (snapshot.connectionState != ConnectionState.done) {
-                return const SizedBox(
-                  height: 120,
-                  width: 180,
-                  child: Center(child: CircularProgressIndicator()),
-                );
+                return const SizedBox(height: 120, width: 180, child: Center(child: CircularProgressIndicator()));
               }
               final data = snapshot.data;
               if (data == null) {
@@ -1469,10 +1614,7 @@ class _ImageBubble extends StatelessWidget {
             },
           ),
         ),
-        if (caption.isNotEmpty && caption != 'bild.jpg') ...[
-          const SizedBox(height: 6),
-          Text(caption),
-        ],
+        if (caption.isNotEmpty && caption != 'bild.jpg') ...[const SizedBox(height: 6), Text(caption)],
       ],
     );
   }
@@ -1600,10 +1742,7 @@ class _RoomToolsState extends State<_RoomTools> {
               ),
               Align(
                 alignment: Alignment.centerLeft,
-                child: TextButton(
-                  onPressed: _busy ? null : () => _run(_inviteByName),
-                  child: const Text('Einladen'),
-                ),
+                child: TextButton(onPressed: _busy ? null : () => _run(_inviteByName), child: const Text('Einladen')),
               ),
             ],
             for (final user in members)
@@ -1621,7 +1760,11 @@ class _RoomToolsState extends State<_RoomTools> {
                               onPressed: _busy
                                   ? null
                                   : () => _run(() => room.setPower(user.id, toggledAdminPower(user.powerLevel.level))),
-                              icon: Icon(user.powerLevel.level >= 50 ? Icons.shield_outlined : Icons.admin_panel_settings_outlined),
+                              icon: Icon(
+                                user.powerLevel.level >= 50
+                                    ? Icons.shield_outlined
+                                    : Icons.admin_panel_settings_outlined,
+                              ),
                             ),
                           if (!room.isDirectChat && _admin)
                             IconButton(
