@@ -16,7 +16,7 @@ Kein Android-Release, keine Sicherheitsfreigabe, keine Marke. Die bekannten Lüc
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -r policy/requirements.txt pytest httpx 'matrix-nio[e2e]==0.26.0' Pillow piexif psycopg2-binary
+.venv/bin/pip install -r policy/requirements.txt pytest httpx 'matrix-nio[e2e]==0.26.0' Pillow piexif psycopg2-binary pynacl signedjson
 python3 scripts/init_local_env.py
 ./scripts/up.sh
 .venv/bin/pytest -q

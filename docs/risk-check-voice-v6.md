@@ -1,5 +1,7 @@
 # Risk check: voice capture, all common Android phones
 
+**Current capture path:** `record` and `just_audio`, Opus/Ogg or AAC. This file remains the risk check of the earlier in-app AudioRecord chain before the `record` switch. Device acceptance of the current path stays in `docs/risk-check-voice-local.md` and `docs/xiaomi-test-checklist.md`.
+
 Written before the code change. The phone that failed is a Xiaomi 14 (HyperOS, Android 15). The same pipeline has to run on Samsung One UI, Pixel, Oppo/OnePlus/Realme ColorOS, Motorola, and Huawei/Honor without Play services, from the app's minSdk through Android 15 and 16.
 
 This file lists what can go wrong, how the code prevents or detects it, and which test or log line proves it. Status (verified / only-emulator / unverified-needs-device) is filled in the report after the build, not guessed here.

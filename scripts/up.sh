@@ -16,6 +16,12 @@ fi
 sudo docker compose up -d --build
 for _ in $(seq 1 60); do
   if curl -fsS "http://127.0.0.1:18018/_hoobird/health" >/dev/null; then
+    if [[ -f runtime/synapse/hoobird.signing.key && ! -r runtime/synapse/hoobird.signing.key ]]; then
+      sudo chown "$(id -u):$(id -g)" runtime/synapse/hoobird.signing.key
+    fi
+    if [[ -f runtime/synapse/hoobird.signing.key ]]; then
+      chmod 600 runtime/synapse/hoobird.signing.key
+    fi
     echo "hoobird stack ready on http://127.0.0.1:18008 (Synapse) and http://127.0.0.1:18018 (policy)"
     exit 0
   fi

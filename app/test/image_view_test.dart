@@ -24,6 +24,7 @@ void main() {
     expect(find.byType(InteractiveViewer), findsOneWidget);
     expect(find.textContaining('Sperrbildschirm'), findsOneWidget);
     expect(find.byTooltip('Speichern'), findsNothing);
+    expect(find.byTooltip('Teilen'), findsNothing);
 
     final viewer = tester.widget<InteractiveViewer>(find.byType(InteractiveViewer));
     expect(viewer.transformationController!.value.getMaxScaleOnAxis(), 1);

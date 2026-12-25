@@ -21,7 +21,7 @@ Auf dieser Maschine suchte Clang die C++-Header von GCC 14. Installiert wurde `g
 ```bash
 cd /pfad/zu/diesem/entwurf
 python3 -m venv .venv
-.venv/bin/pip install -r policy/requirements.txt pytest httpx 'matrix-nio[e2e]==0.26.0' Pillow piexif psycopg2-binary
+.venv/bin/pip install -r policy/requirements.txt pytest httpx 'matrix-nio[e2e]==0.26.0' Pillow piexif psycopg2-binary pynacl signedjson
 ./scripts/up.sh
 curl -fsS http://127.0.0.1:18018/_hoobird/health
 curl -fsS http://127.0.0.1:18008/health
@@ -48,7 +48,7 @@ flutter build linux
 flutter test test/recovery_live_test.dart
 ```
 
-Der Recovery-Test legt eigene Kinderkonten an und setzt ein Passwort zurück. Er braucht den laufenden Stack. Er ist kein Widget-Test und schaltet die HTTP-Sperre von `flutter test` aus, sonst antwortet das Test-Binding auf jeden Request mit 400.
+Der Recovery-Test legt eigene Kinderkonten an und setzt ein Passwort zurück. Er braucht den laufenden Stack. Er ist kein Widget-Test und schaltet die HTTP-Sperre von `flutter test` aus, sonst antwortet das Test-Binding auf jeden Request mit 400. `pytest` und der Recovery-Test nehmen dieselbe Sperrdatei `runtime/hoobird-stack.lock`. Parallel gestartet wartet der zweite Lauf. `matrix-nio[e2e]` allein zog in der Cloud `pynacl` nicht nach; deshalb stehen `pynacl` und `signedjson` in der Installationszeile. `psql` kommt aus `postgresql-client`.
 
 Beispielkonten, nachdem `python scripts/seed_demo.py` durchgelaufen ist. Die Passwörter stehen im Skript, weil das Skript sie in der lokalen Datenbank setzt. Sie sind erfunden und gelten nur dort. Die Liste der Konten ohne Wiederholung der Passwörter: oma und linus als Eltern, mara und fremder als Erwachsene, jonas als Kind. Gerätekennungen: OMADEMO01, LINUSDEMO1, MARADEMO01, FREMDDEMO1, JONASDEMO01. Die ausführliche Ausgabe schreibt das Skript nach `runtime/demo-accounts.json`.
 
@@ -64,9 +64,9 @@ Ohne `--dart-define` merkt sich die App Homeserver `http://127.0.0.1:18008` und 
 
 Der Test schreibt die Policy-Datenbank und `event_json` in eigene Restore-Datenbanken und löscht diese danach. Die laufende Datenbank bleibt. Der Synapse-Signierschlüssel liegt unter `runtime/synapse/hoobird.signing.key`. Wer den Stack mit Root-Docker startet, muss die Datei für den Test lesbar machen. Der Schlüssel ist kein persönlicher Sicherungsschlüssel.
 
-## Physisches Android, noch nicht gelaufen
+## Physisches Android
 
-Nicht gelaufen, weil kein SDK, kein Emulator und kein Gerät vorhanden waren. Wenn ein Gerät da ist:
+Die Geräteabnahme bleibt lokal. Der aktuelle Quellstand scannt den Eltern-QR und nimmt Sprache über `record` und `just_audio` auf. Die Liste unten ist der alte Loopback-Weg. Wenn ein Gerät da ist:
 
 1. Android-SDK mit `compileSdk` 36 und ein NDK, das Flutter 3.47 verlangt. `flutter doctor -v` nennt die Version.
 2. `cd app && flutter build apk --debug`. Der erste Build kompiliert Vodozemac. Dafür braucht die Maschine Rust. cargokit kann rustup nachziehen. Das dauert und ist hier nicht gemessen.
@@ -75,6 +75,6 @@ Nicht gelaufen, weil kein SDK, kein Emulator und kein Gerät vorhanden waren. We
 5. Eine neue Textzeile senden. In `event_json` darf der Satz nicht stehen.
 6. Als Jonas nur mit der Gerätekennung `JONASDEMO01` anmelden. Eine zweite, nicht freigegebene Kennung muss von der Policy mit 403 abgewiesen werden.
 7. Als Elternteil Oma in den Einstellungen Mara für Jonas sperren. Ein generischer Client, nicht die App, darf danach keinen Raum mit Jonas und Mara mehr anlegen. Das deckt `tests/test_policy_enforcement.py` schon serverseitig ab. Auf dem Gerät nur nachsehen, ob die App die Ablehnung zeigt und nicht so tut, als wäre der Chat offen.
-8. Kein QR scannen und kein Bluetooth erwarten. Beides ist nicht in diesem Build.
+8. Den Eltern-QR scannen oder abtippen. SAS und Bluetooth bleiben ungebaut. Die Xiaomi-Liste steht in `docs/xiaomi-test-checklist.md`.
 
 Ein grüner Instrumentierungslauf auf einem Gerät wäre immer noch kein Audit.

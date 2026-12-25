@@ -98,6 +98,43 @@ void main() {
     await tester.pump();
   });
 
+  testWidgets('Mit Kamera bleibt Abtippen sichtbar', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: LinkScanPage()));
+    expect(find.text('Abtippen'), findsOneWidget);
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+      if (find.textContaining('abgetippt').evaluate().isNotEmpty) break;
+    }
+    expect(find.text('Abtippen'), findsOneWidget);
+    expect(find.text('Code scannen'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Die Scan-Seite lässt sich wieder verlassen', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () {
+              Navigator.push<void>(
+                context,
+                MaterialPageRoute(builder: (_) => const LinkScanPage(useCamera: false)),
+              );
+            },
+            child: const Text('öffnen'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('öffnen'));
+    await tester.pumpAndSettle();
+    expect(find.text('Code scannen'), findsOneWidget);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('öffnen'), findsOneWidget);
+    expect(find.text('Code scannen'), findsNothing);
+  });
+
   testWidgets('Ein gerastertes Bild wird als Code zurückgegeben', (tester) async {
     const code = LinkCode(childId: '@kind:hoobird.local', code: 'zzz');
     final pixels = rasterizeLinkQr(code.payload);

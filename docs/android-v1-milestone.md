@@ -30,6 +30,8 @@ Die frischen Läufe stehen unten, getrennt nach Commit. Ein bestandener Test ist
 
 ## Frische Läufe
 
+Die folgenden Läufe beschreiben den damaligen Stand. Der aktuelle Quelltext steht oben unter Gebaut. Aussagen wie „Eltern-QR nicht gebaut“ oder die eigene AudioRecord-Kette gelten nur für den jeweiligen historischen Lauf.
+
 Ausgeführt am 2026-11-08 auf dem isolierten Loopback-Stack (Synapse `127.0.0.1:18008`, Policy `127.0.0.1:18018`). Ältere Zählungen aus der Veröffentlichung werden hier nicht wiederholt. Der erste Lauf gehört zum vorherigen Commit dieses Zweigs. Der zweite Lauf ist der Stand danach. Die Zahlen werden nicht vermischt.
 
 ### Erster Lauf

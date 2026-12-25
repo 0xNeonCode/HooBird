@@ -20,6 +20,7 @@ HooBird bleibt ein experimenteller Prototyp. Kein Store, kein Deploy, kein APK, 
 | 6. Risikoanalyse QR-Scan | `docs/risk-check-qr-scan.md` |
 | Logo R4 | unverändert |
 | Xiaomi-Hörprobe und Geräteabnahme | nicht erledigt, nur am Handy |
+| Nacharbeit: Cloud-Install, Stack-Sperre, restliche Doku, weitere Tests | erledigt |
 
 ## Was geändert wurde
 
@@ -44,6 +45,14 @@ Die Aufnahme bleibt bei `record` und `just_audio`. Keine eigene Encoder-Kette.
 - `docs/android-v1-milestone.md` und `docs/xiaomi-test-checklist.md` beschreiben den Stand von `local/voice-record` plus dieser Nacht: Kamera-Scan, `record`/`just_audio`, Chat-Leiste, Logo R4. Die historischen Läufe bleiben stehen.
 - `docs/risk-check-qr-scan.md` neu.
 - Diese Datei.
+- Nacharbeit: `docs/local-handoff.md` nennt Scan, `record`/`just_audio`, `pynacl` und die Stack-Sperre. `docs/risk-check-voice-v6.md` bleibt der historische AudioRecord-Check und sagt das oben. Die historischen Läufe im Meilenstein sind als damaliger Stand gekennzeichnet.
+
+### Nacharbeit
+
+- Cloud-Install zieht `postgresql-client`, Linux-Desktop-Pakete, `pynacl` und `signedjson` nach.
+- `./scripts/up.sh` macht den lokalen Signierschlüssel für den Test lesbar, ohne den Inhalt auszugeben.
+- `pytest` und der Recovery-Test nehmen `runtime/hoobird-stack.lock`.
+- Weitere Tests: Scan-Seite verlassen, Abtippen während die Kamera angefragt wird, Bildansicht mit Sperre ohne Teilen.
 
 ## Tests in dieser Nacht
 
@@ -52,13 +61,13 @@ Umgebung: Flutter 3.47.9. Lokaler Stack über `./scripts/up.sh` auf `127.0.0.1:1
 | Lauf | Ergebnis |
 |---|---|
 | `flutter analyze` | ohne Befund |
-| `flutter test` ohne Recovery | 51 bestanden |
-| `flutter test test/recovery_live_test.dart` | zuerst bestanden. Ein späterer Lauf parallel zu `pytest` scheiterte mit `Master or user keys not found`. Derselbe Test danach allein: bestanden. |
-| `.venv/bin/pytest -q` | 37 bestanden |
+| `flutter test` ohne Recovery | zuerst 51, nach der Nacharbeit 53 bestanden |
+| `flutter test test/recovery_live_test.dart` | zuerst bestanden. Ein späterer Lauf parallel zu `pytest` scheiterte mit `Master or user keys not found`. Danach allein bestanden. Nach der Stack-Sperre erneut bestanden, auch während `pytest` lief. |
+| `.venv/bin/pytest -q` | 37 bestanden, auch nach der Nacharbeit |
 
 Für den Recovery-Lauf wurde `flutter build linux` gebraucht, kein APK. Der erste Linux-Bau scheiterte am fehlenden `libstdc++`-Linkerpfad und danach am Installationsziel `/usr/local`. Die Bibliothek lag danach im lokalen Bundle.
 
-`cloud-install.sh` zog `matrix-nio[e2e]` ohne `pynacl`. `pynacl` und `signedjson` wurden in der lokalen `.venv` nachgezogen, nicht ins Repo. `psql` fehlte und wurde nachinstalliert. Der Synapse-Signierschlüssel lag root-only; der Test braucht Lesezugriff. Der Schlüsselinhalt steht hier nicht.
+`cloud-install.sh` zog zuerst `matrix-nio[e2e]` ohne `pynacl`. Die Nacharbeit trägt `pynacl`, `signedjson` und `psql` in die Install-Skripte ein. Der Schlüsselinhalt steht hier nicht.
 
 ## Was nur am Handy prüfbar bleibt
 
@@ -76,7 +85,7 @@ Emulator mit Kamerabild lief in dieser Nacht nicht. `/dev/kvm` fehlte. Live-Kame
 
 - Geräteabnahme: Cloud sieht weder Xiaomi noch USB.
 - APK: in dieser Nacht untersagt, außer der Founder verlangt ihn danach.
-- Recovery-Live-Test ist gegen Überlappung mit `pytest` empfindlich. Einzeln war er grün.
+- Recovery-Live-Test war gegen Überlappung mit `pytest` empfindlich. Die Nacharbeit setzt eine gemeinsame Sperrdatei.
 - Push (UnifiedPush/ntfy oder FCM): Founder-Entscheidung, nicht gebaut.
 - PR 2 unverändert und nicht gemergt.
 
