@@ -1,0 +1,6 @@
+{
+  "name": "HooBird",
+  "baseInstall": "bash .cursor/cloud-base-install.sh",
+  "install": "bash .cursor/cloud-install.sh",
+  "start": "sudo service docker start || true"
+}

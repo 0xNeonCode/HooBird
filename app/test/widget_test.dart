@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright 2026. Legal name of the copyright holder is not recorded in this repository.
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hoobird/main.dart';
 import 'package:hoobird/security_label.dart';
@@ -19,6 +20,7 @@ void main() {
     final controller = HoobirdController(prefs: prefs);
     await tester.pumpWidget(HoobirdApp(controller: controller));
     expect(find.text('HooBird'), findsOneWidget);
+    expect(find.byType(Image), findsOneWidget);
     expect(find.text('Anmelden'), findsOneWidget);
     expect(find.text('Uhats'), findsNothing);
     expect(find.text('System'), findsOneWidget);
