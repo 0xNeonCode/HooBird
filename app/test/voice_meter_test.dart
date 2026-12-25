@@ -40,6 +40,17 @@ void main() {
     VoiceIo.debugReset();
   });
 
+  test('Pegel über 1 werden gekappt, Zurücksetzen leert die Wellenform', () {
+    final meter = VoiceMeter()..recording = true;
+    meter.apply({'kind': 'recording', 'elapsedMs': 100, 'amplitude': 1.8});
+    expect(meter.levels, [1.0]);
+    expect(meter.peak, 1.0);
+    meter.reset();
+    expect(meter.levels, isEmpty);
+    expect(meter.peak, 0);
+    expect(meter.elapsedMs, 0);
+  });
+
   test('Kanalereignisse werden in Textschlüssel übersetzt', () {
     expect(
       VoiceIo.parseEvent({'kind': 'recording', 'elapsedMs': 10, 'amplitude': 0.1}),

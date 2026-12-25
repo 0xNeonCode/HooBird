@@ -32,6 +32,29 @@ void main() {
     await tester.tap(find.byType(InteractiveViewer));
     await tester.pump(const Duration(milliseconds: 400));
     expect(viewer.transformationController!.value.getMaxScaleOnAxis(), greaterThan(1));
+    await tester.tap(find.byType(InteractiveViewer));
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.byType(InteractiveViewer));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(viewer.transformationController!.value.getMaxScaleOnAxis(), 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Ohne Sperre zeigt die Bildansicht Speichern und Teilen', (tester) async {
+    final png = Uint8List.fromList(
+      base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      ),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ImageViewerPage(bytes: png, allowExport: true),
+      ),
+    );
+    await tester.pump();
+    expect(find.byTooltip('Speichern'), findsOneWidget);
+    expect(find.byTooltip('Teilen'), findsOneWidget);
+    expect(find.textContaining('Sperrbildschirm'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }

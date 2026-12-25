@@ -29,6 +29,37 @@ void main() {
     expect(machine.up(1500), 'send');
   });
 
+  test('Loslassen vor dem Halten bleibt idle, Sperren hat Vorrang vor Abbrechen', () {
+    final machine = VoiceHoldMachine();
+    machine.down();
+    expect(machine.up(1500), 'idle');
+
+    machine.down();
+    machine.arm();
+    expect(machine.move(-100, -80), 'lock');
+    expect(machine.locked, isTrue);
+    expect(machine.cancelled, isFalse);
+    expect(machine.up(200), 'locked');
+  });
+
+  testWidgets('Die gesperrte Aufnahme zeigt das Schloss, nicht den Abbruchhinweis', (tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: VoiceRecordingChrome(
+            clock: '0:02',
+            levels: [0.2, 0.8],
+            locked: true,
+          ),
+        ),
+      ),
+    );
+    expect(find.byIcon(Icons.lock), findsOneWidget);
+    expect(find.text('Wischen zum Abbrechen'), findsNothing);
+    expect(find.text('0:02'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('Gedrückt halten sendet, Wischen sperrt oder verwirft', (tester) async {
     final counts = _Counts();
     await tester.pumpWidget(_Harness(counts: counts));

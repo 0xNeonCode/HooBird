@@ -37,6 +37,8 @@ void main() {
       readerLines(sendReceipts: true, readers: const [], waiting: const ['@b:example']).first.kind,
       ReaderLineKind.none,
     );
+    expect(receiptPlan(sendReceipts: false).privateRead, isTrue);
+    expect(receiptPlan(sendReceipts: true).privateRead, isTrue);
   });
 
   test('Die Eule braucht die Anzeige und dass alle gelesen haben', () {

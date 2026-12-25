@@ -17,5 +17,12 @@ void main() {
     expect(showsNewest([(index: 0, leadingEdge: -0.3), (index: 1, leadingEdge: 0.1)]), isFalse);
     expect(showsNewest([(index: 4, leadingEdge: 0.0)]), isFalse);
     expect(showsNewest(const []), isTrue);
+    expect(showsNewest([(index: 0, leadingEdge: -0.02)]), isTrue);
+    expect(showsNewest([(index: 0, leadingEdge: -0.021)]), isFalse);
+  });
+
+  test('eigene neue Nachricht zählt, eine unveränderte Liste nicht', () {
+    expect(addedAtNewest(['b', 'a'], ['b', 'a']), 0);
+    expect(addedAtNewest(['b', 'a'], ['c', 'b', 'a']), 1);
   });
 }
