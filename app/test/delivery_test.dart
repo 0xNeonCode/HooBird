@@ -46,6 +46,17 @@ void main() {
       everyoneJoinedHasRead(messageIndex: 0, receiptIndexByMember: const {}, otherJoinedMemberIds: const []),
       isFalse,
     );
+    expect(
+      everyoneJoinedHasRead(
+        messageIndex: 1,
+        receiptIndexByMember: const {'@a:example': 0},
+        otherJoinedMemberIds: const ['@a:example', '@b:example'],
+      ),
+      isFalse,
+    );
+    expect(receiptCoversMessage(messageIndex: -1, receiptIndex: 0), isFalse);
+    expect(deliveryLabel(OutboundDelivery.sending), 'Wird gesendet');
+    expect(deliveryLabel(OutboundDelivery.failed), 'Senden fehlgeschlagen');
   });
 
   testWidgets('Zustände zeigen Uhr, einen Haken, Eulen und den Fehler', (tester) async {

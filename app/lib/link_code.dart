@@ -62,14 +62,48 @@ String? decodeQrPixels({required int width, required int height, required Int32L
   }
 }
 
+/// Bytes the last sampled Y value needs. Rows may be padded, and a sample
+/// may skip bytes when [pixelStride] is greater than 1. Null when the
+/// geometry cannot address a plane.
+int? yPlaneNeededBytes({
+  required int width,
+  required int height,
+  required int rowStride,
+  int pixelStride = 1,
+}) {
+  if (width <= 0 || height <= 0 || pixelStride < 1 || rowStride < width * pixelStride) {
+    return null;
+  }
+  return (height - 1) * rowStride + (width - 1) * pixelStride + 1;
+}
+
 /// Camera Y plane to ARGB so [decodeQrPixels] can read a live frame.
-Int32List yPlaneToArgb(Uint8List yPlane, {required int width, required int height, required int rowStride}) {
+///
+/// A row stride larger than the width skips the padding. A plane shorter
+/// than the last needed byte returns an empty list and does not read past
+/// the buffer.
+Int32List yPlaneToArgb(
+  Uint8List yPlane, {
+  required int width,
+  required int height,
+  required int rowStride,
+  int pixelStride = 1,
+}) {
+  final needed = yPlaneNeededBytes(
+    width: width,
+    height: height,
+    rowStride: rowStride,
+    pixelStride: pixelStride,
+  );
+  if (needed == null || yPlane.length < needed) return Int32List(0);
   final pixels = Int32List(width * height);
   var index = 0;
   for (var row = 0; row < height; row++) {
     final start = row * rowStride;
     for (var column = 0; column < width; column++) {
-      final y = yPlane[start + column];
+      final at = start + column * pixelStride;
+      if (at < 0 || at >= yPlane.length) return Int32List(0);
+      final y = yPlane[at];
       pixels[index++] = 0xFF000000 | (y << 16) | (y << 8) | y;
     }
   }

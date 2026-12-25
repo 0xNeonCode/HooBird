@@ -130,6 +130,19 @@ void main() {
     expect(voiceSilentPeak, 32);
     expect(voiceTakeHint('too_short'), 'Zu kurz. Halte die Taste etwas länger.');
     expect(voiceTakeHint('silent'), 'Mikrofon blockiert. Nichts wurde gesendet.');
+    // Peak-Gate: 32 is the floor, 31 is still silence. NaN is not a take.
+    expect(
+      voiceTakeRejection(byteLength: 8000, elapsedMs: 1500, rms: 0.01, decoded: true, maxAbs: 32),
+      isNull,
+    );
+    expect(
+      voiceTakeRejection(byteLength: 8000, elapsedMs: 1500, rms: 0.01, decoded: true, maxAbs: 31),
+      'silent',
+    );
+    expect(
+      voiceTakeRejection(byteLength: 8000, elapsedMs: 1500, rms: double.nan, decoded: true, maxAbs: 8000),
+      'silent',
+    );
   });
 
   test('Live-Pegel: Recorder-Stille ist null, leise Sprache hat einen Peak', () {
@@ -154,6 +167,38 @@ void main() {
     expect(resampleLevels([0.1, 0.9, 0.2, 0.4], 2), [0.9, 0.4]);
     expect(resampleLevels(const [], 3), [0, 0, 0]);
     expect(voiceClock(65000), '1:05');
+    expect(waveformFromPeaks(const []), isEmpty);
+    expect(waveformLevel(0), 0);
+    expect(resampleLevels([0.2, 0.4], 0), isEmpty);
+  });
+
+  testWidgets('Eine ruhende Sprachblase zeigt nur die Dauer, Springen bleibt aus', (tester) async {
+    double? seekTo;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Center(
+            child: VoiceMessageBubble(
+              levels: const [0.1, 0.8, 0.3, 0.9],
+              durationMs: 10000,
+              positionMs: 2500,
+              active: false,
+              playing: false,
+              speed: 1,
+              onPlay: () {},
+              onSpeed: () {},
+              onSeek: (fraction) => seekTo = fraction,
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(find.text('0:10'), findsOneWidget);
+    expect(find.text('0:02 / 0:10'), findsNothing);
+    expect(find.byTooltip('Abspielen'), findsOneWidget);
+    final wave = find.byType(CustomPaint).last;
+    await tester.tapAt(tester.getTopLeft(wave) + Offset(tester.getSize(wave).width * 0.75, 18));
+    expect(seekTo, isNull);
   });
 
   testWidgets('Sprachblase zeigt Zeit, spielt und springt in der Wellenform', (tester) async {

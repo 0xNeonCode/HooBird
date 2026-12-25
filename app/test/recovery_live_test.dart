@@ -64,6 +64,7 @@ void main() {
       final parentPassword = _disposablePassword();
       var password = _disposablePassword();
       final resetPassword = _disposablePassword();
+      final stackLock = await _lockLocalStack();
       try {
         final admin = await _policyLogin(httpClient, 'hoobird-admin', adminPassword, 'ADMINREC01');
         final suffix = Random().nextInt(1 << 32).toRadixString(16);
@@ -103,6 +104,7 @@ void main() {
         clients.add(first);
         final recoveryKey = await first.initCryptoIdentity();
         expect(recoveryKey.length, greaterThan(20));
+        await _waitIdentity(first);
         final state = await first.getCryptoIdentityState();
         expect(state.initialized, isTrue);
         expect(state.connected, isTrue);
@@ -224,6 +226,8 @@ void main() {
         }
         httpClient.close();
         await root.delete(recursive: true);
+        await stackLock.unlock();
+        await stackLock.close();
       }
     },
     timeout: const Timeout(Duration(minutes: 6)),
@@ -310,6 +314,31 @@ Future<Room> _waitEncrypted(Client client, String roomId) async {
     await Future<void>.delayed(const Duration(milliseconds: 250));
   }
   throw TestFailure('Raum wurde nicht als verschlüsselt sichtbar');
+}
+
+Future<RandomAccessFile> _lockLocalStack() async {
+  final file = File('../runtime/hoobird-stack.lock');
+  await file.parent.create(recursive: true);
+  final handle = await file.open(mode: FileMode.append);
+  await handle.lock(FileLock.exclusive);
+  return handle;
+}
+
+Future<void> _waitIdentity(Client client) async {
+  Object? last;
+  for (var i = 0; i < 20; i++) {
+    try {
+      final state = await client.getCryptoIdentityState();
+      if (state.initialized && state.connected) {
+        await client.encryption!.keyManager.getRoomKeysBackupInfo();
+        return;
+      }
+    } catch (exc) {
+      last = exc;
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 400));
+  }
+  throw TestFailure('Sicherungsschlüssel nicht bereit: $last');
 }
 
 Future<void> _waitBackup(Client client) async {

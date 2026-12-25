@@ -7,6 +7,8 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
   build-essential clang cmake ninja-build pkg-config \
   python3 python3-pip python3-venv \
   curl git unzip xz-utils zip libglu1-mesa \
+  libgtk-3-dev liblzma-dev libstdc++-14-dev \
+  postgresql-client \
   docker.io docker-compose-v2
 
 FLUTTER_HOME="${HOME}/flutter"
